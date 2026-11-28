@@ -106,6 +106,10 @@ private:
     Settings::NvidiaDlssQuality quality_mode{};
     Settings::NvidiaDlssPreset model_preset{};
     Settings::NvidiaDlssQuality evaluated_mode{}; ///< Recorded on the scheduler's worker
+    /// The render sizes the options set last accept without new options (scheduler's worker):
+    /// the game's dynamic resolution moves within them every few seconds.
+    bool options_set{};
+    u32 range_min_width{}, range_min_height{}, range_max_width{}, range_max_height{};
     u32 frame_index{};
     vk::Image output_image;
     vk::ImageView output_view;

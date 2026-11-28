@@ -479,23 +479,31 @@ bool StreamlineDlssUpscaler::Upscale(const Inputs& in) {
     if (failed) {
         return false;
     }
-    const bool extent_changed = !output_image || in.render_size.width != render_extent.width ||
-                                in.render_size.height != render_extent.height ||
-                                in.upscale_size.width != upscale_extent.width ||
+    // A render size change alone is the game's dynamic resolution (Xenoblade DE moves between
+    // 720p and 540p every few seconds): the output stays, and DLSS keeps its options (and its
+    // feature, history and memory) while the new size is within the range they accept. Recreating
+    // them each time waited for the GPU and reallocated ~170 MB: a hitch at every switch.
+    // EDEN_NX2_DLSS_DYNRES=0 restores the old behaviour.
+    static const bool keep_on_resize = EnvInt("EDEN_NX2_DLSS_DYNRES", 1) != 0;
+    const bool output_changed = !output_image || in.upscale_size.width != upscale_extent.width ||
                                 in.upscale_size.height != upscale_extent.height;
+    const bool render_changed = in.render_size.width != render_extent.width ||
+                                in.render_size.height != render_extent.height;
     const auto settings = Settings::GetNvidiaDlssRuntimeSettings();
-    const bool options_changed = extent_changed || in.hdr != hdr_input ||
-                                 quality_mode != settings.quality ||
-                                 model_preset != settings.preset;
-    const bool reset = in.reset || options_changed;
-    if (options_changed && !extent_changed) {
+    const bool hard_change = output_changed || in.hdr != hdr_input ||
+                             quality_mode != settings.quality ||
+                             model_preset != settings.preset ||
+                             (render_changed && !keep_on_resize);
+    const bool options_changed = hard_change || render_changed;
+    const bool reset = in.reset || hard_change;
+    if (hard_change && !output_changed) {
         scheduler.Finish();
     }
-    if (extent_changed) {
+    if (output_changed) {
         CreateOutput(in.upscale_size);
-        render_extent = in.render_size;
         upscale_extent = in.upscale_size;
     }
+    render_extent = in.render_size;
     hdr_input = in.hdr;
     quality_mode = settings.quality;
     model_preset = settings.preset;
@@ -560,7 +568,7 @@ bool StreamlineDlssUpscaler::Upscale(const Inputs& in) {
     }
 
     scheduler.RequestOutsideRenderPassOperationContext();
-    scheduler.Record([this, in, options, options_changed, requested = settings.quality,
+    scheduler.Record([this, in, options, options_changed, hard_change, requested = settings.quality,
                       preset_setting = settings.preset, index, constants, set_constants,
                       frame_gen, frame_gen_inputs, output_image_handle = *output_image,
                       output_view_handle = *output_view](vk::CommandBuffer cmdbuf) {
@@ -664,6 +672,13 @@ bool StreamlineDlssUpscaler::Upscale(const Inputs& in) {
                 if (!options_changed) {
                     return true;
                 }
+                if (!hard_change && options_set && in.render_size.width >= range_min_width &&
+                    in.render_size.width <= range_max_width &&
+                    in.render_size.height >= range_min_height &&
+                    in.render_size.height <= range_max_height) {
+                    // Within the range the current options accept: the tags' extents carry it.
+                    return true;
+                }
                 namespace Mode = VideoCommon::DlssMode;
                 auto validated = options;
                 const auto selection = Mode::Select(
@@ -701,6 +716,27 @@ bool StreamlineDlssUpscaler::Upscale(const Inputs& in) {
                 }
                 validated.mode = ModeFor(*selection.mode);
                 evaluated_mode = *selection.mode;
+                options_set = false;
+                {
+                    sl::DLSSOptimalSettings optimal{};
+                    const auto query =
+                        reinterpret_cast<PFun_slDLSSGetOptimalSettings*>(get_optimal_settings);
+                    if (query(validated, optimal) == sl::Result::eOk &&
+                        optimal.renderWidthMax != 0) {
+                        range_min_width = optimal.renderWidthMin;
+                        range_min_height = optimal.renderHeightMin;
+                        range_max_width = optimal.renderWidthMax;
+                        range_max_height = optimal.renderHeightMax;
+                        LOG_INFO(Render_Vulkan,
+                                 "NVIDIA DLSS (Streamline): keeps these options from {}x{} to "
+                                 "{}x{} render size",
+                                 range_min_width, range_min_height, range_max_width,
+                                 range_max_height);
+                    } else {
+                        range_min_width = range_min_height = 1;
+                        range_max_width = range_max_height = 0; // nothing kept
+                    }
+                }
                 LOG_INFO(Render_Vulkan,
                          "NVIDIA DLSS (Streamline): {}x{} -> {}x{}, mode {}, preset {}, {}",
                          in.render_size.width, in.render_size.height, in.upscale_size.width,
@@ -709,6 +745,7 @@ bool StreamlineDlssUpscaler::Upscale(const Inputs& in) {
                          validated.colorBuffersHDR == sl::eTrue ? "HDR" : "LDR");
                 const auto set = reinterpret_cast<PFun_slDLSSSetOptions*>(set_options);
                 api_result = set(viewport, validated);
+                options_set = api_result == sl::Result::eOk;
                 return api_result == sl::Result::eOk;
             },
             [&] {
@@ -764,7 +801,7 @@ bool StreamlineDlssUpscaler::Upscale(const Inputs& in) {
         // NGX doesn't report the model it picked, but its memory tells them apart: at 3840x2160
         // output DLSS 310.9 allocates about 198 MB for presets E and F and 307 MB for J and K.
         sl::DLSSState state{};
-        if (options_changed && get_state &&
+        if (hard_change && get_state &&
             reinterpret_cast<PFun_slDLSSGetState*>(get_state)(viewport, state) == sl::Result::eOk) {
             LOG_INFO(Render_Vulkan, "NVIDIA DLSS (Streamline): preset {} allocated {:.1f} MB",
                      static_cast<int>(options.dlaaPreset),
