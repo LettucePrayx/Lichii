@@ -16,15 +16,17 @@ constexpr bool ValidColorFormats(VideoCore::Surface::PixelFormat input,
     // RGBA8 output; the history stays half-float whatever the output.
     return (input == PixelFormat::B10G11R11_FLOAT && output == input) ||
            (input == PixelFormat::B10G11R11_FLOAT && output == PixelFormat::A8B8G8R8_UNORM) ||
-           (!use_history && input == PixelFormat::A8B8G8R8_SRGB &&
+           (!use_history &&
+            (input == PixelFormat::A8B8G8R8_SRGB || input == PixelFormat::B10G11R11_FLOAT) &&
             output == PixelFormat::R16G16B16A16_FLOAT);
 }
 
-// The depth FSR 3.1 and DLSS read through a depth-aspect view: 32-bit float or 24-bit with stencil.
+// The depth FSR 3.1 and DLSS read through a depth-aspect view: 32-bit float or 24-bit (Fast
+// Fusion's race depth is 24-bit).
 constexpr bool IsUpscalerDepthFormat(VideoCore::Surface::PixelFormat format) {
     using VideoCore::Surface::PixelFormat;
     return format == PixelFormat::D32_FLOAT || format == PixelFormat::D24_UNORM_S8_UINT ||
-           format == PixelFormat::S8_UINT_D24_UNORM;
+           format == PixelFormat::S8_UINT_D24_UNORM || format == PixelFormat::X8_D24_UNORM;
 }
 
 /// The NVN2 DLSS replacement (Xenoblade Switch 2 Editions) also takes D32 with stencil, through
@@ -36,7 +38,7 @@ constexpr bool IsUpscalerDepthFormat(VideoCore::Surface::PixelFormat format, boo
 
 constexpr std::uint64_t FastFusionProgramId = 0x040041E0212AE000ULL;
 constexpr std::array FastFusionCandidates{0xb8ed9b1cd5c24e6dULL, 0x7f0f03c0529ca569ULL,
-                                          0x7a06618494a29bcdULL};
+                                          0x7a06618494a29bcdULL, 0xd4ae33b8c2daa40dULL};
 
 constexpr bool IsFastFusionCandidate(std::uint64_t title, std::uint64_t shader) {
     if (title != FastFusionProgramId) {
